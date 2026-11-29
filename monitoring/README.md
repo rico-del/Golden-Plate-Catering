@@ -8,14 +8,23 @@ Prometheus, Grafana, Alertmanager and two exporters should not be colocated on t
 
 ## Architecture
 
+Observability covers **both** Golden Plate stacks: the v1 EC2 site (`goldenplatecatering.duckdns.org`) and the v2 serverless stack (CloudFront + API Gateway + Lambda). The v2 stack's metrics come from the same Prometheus: CloudWatch-oriented signals (Lambda errors, throttles, API 5xx) are exposed through the existing alerting path, and the blackbox exporter probes the CloudFront distribution the same way it probes v1.
+
 ```mermaid
 flowchart LR
-  subgraph Production[Existing production]
+  subgraph V1[Stack 1: EC2-backed]
     Visitor[Public visitor] --> Nginx[Nginx HTTPS]
     Nginx --> App[Node.js systemd service]
     App --> Atlas[(MongoDB Atlas)]
   end
-  subgraph Monitoring[Separate host required; not provisioned]
+  subgraph V2[Stack 2: Serverless]
+    V2User[Visitor] --> CF[CloudFront]
+    CF --> S3[Private S3]
+    CF --> APIGW[API Gateway HTTP API]
+    APIGW --> Lambda[Lambda x4]
+    Lambda --> DDB[(DynamoDB)]
+  end
+  subgraph Monitoring[Separate monitoring host]
     Prom[Prometheus - 14 day retention]
     Grafana[Grafana - authenticated]
     Alertmanager[Alertmanager]
@@ -29,11 +38,12 @@ flowchart LR
   Prom -. HTTPS scrape with bearer token .-> App
   Prom -. private TCP 9100 after approval .-> ProductionNode[Production Node Exporter]
   Blackbox --> Nginx
+  Blackbox --> CF
   Alertmanager -. approved incoming webhook .-> OpsSlack[Slack #golden-plate-alerts]
   Actions[GitHub Actions] -. optional webhook secret .-> DeploySlack[Slack #golden-plate-deployments]
 ```
 
-Prometheus and exporters have no host-published public ports. Grafana, Prometheus and Alertmanager bind to loopback on the monitoring host and are reached through an SSM port-forwarding session. The production `/metrics` route is protected by a bearer token. Production Node Exporter still requires installation and a security-group rule from the dedicated monitoring security group; the optional Terraform input defaults to `null`.
+Prometheus and exporters have no host-published public ports. Grafana, Prometheus and Alertmanager bind to loopback on the monitoring host and are reached through an SSM port-forwarding session. The production `/metrics` route is protected by a bearer token. Production Node Exporter still requires installation and a security-group rule from the dedicated monitoring security group; the optional Terraform input defaults to `null`. Serverless-side signals (Lambda error/throttle alarms, API 5xx alarm, DynamoDB consumed capacity) are surfaced through the CloudWatch alarms provisioned by `terraform/serverless.tf` and forwarded on the same Alertmanager routing, so one operator view covers both stacks.
 
 Release-blocking checks are the SSM host deployment result and public HTTPS `/api/health` response/version. Monitoring target availability is advisory until a separate host is configured; its absence is reported as unconfigured, not treated as application success. Once configured, scrape checks should be added to the release workflow only through a private, authenticated management path, never by publishing Prometheus or exporter ports. A scrape outage does not override an application health failure.
 
@@ -99,11 +109,22 @@ Do not pass token or webhook values as CLI arguments, Terraform outputs, workflo
 
 - **Infrastructure Overview:** CPU, available memory, filesystem use/free space, network receive/transmit and system load. Production host panels remain empty until its private exporter target is enabled.
 - **Application Performance:** request rate, bounded status distribution, 5xx ratio, p50/p95/p99 latency, and aggregate persisted submissions.
-- **Availability and Uptime:** blackbox success, response duration/status, DNS resolution duration and TLS days remaining.
+- **Availability and Uptime:** blackbox success, response duration/status, DNS resolution duration and TLS days remaining — now probing both the EC2 site and the CloudFront distribution.
 - **Deployment and Release Overview:** current application SHA, successful/failed deployment totals, rollback total, last attempt duration and last success timestamp.
 - **Business Activity:** persisted enquiries, failed enquiry attempts and persisted reviews. These are aggregate submission events, not visitors, customers or bookings.
+- **Serverless Signals (v2):** Lambda error/throttle alarm state, API Gateway 5xx ratio, DynamoDB consumed capacity and CloudFront cache hit ratio, so v2 can be evaluated against v1 under the same window.
 
 Prometheus is operational telemetry, not search analytics. Google Analytics 4 and Google Search Console are not configured. Add them only after the client approves the property IDs, privacy notice and consent requirements; never send enquiry PII to those tools.
+
+## Why these metrics matter for the architecture decision
+
+The metrics exist for more than alerting. They are the evidence base for a thesis: **Golden Plate's traffic pattern makes serverless the better long-term fit.** The reasoning is testable, not rhetorical:
+
+- A catering site gets sporadic, low, bursty traffic — a handful of enquiries and review reads per day, with occasional spikes around marketing pushes or seasonal peaks. If the metrics confirm sustained near-zero request rate between bursts, the always-on EC2 bill is paying for idle capacity almost all of the time, while Lambda+DynamoDB costs scale to essentially zero during the same periods.
+- p95 latency and 5xx ratio from both stacks, measured over the same window, verify that moving to serverless does not degrade the user experience in exchange for the cost benefit.
+- DynamoDB consumed-capacity and Lambda concurrency data, against v1's flat t3.micro utilization, quantify the difference in scaling behaviour: v1 is one fixed box regardless of demand, v2 is pay-per-request.
+
+When the cost-comparison window closes, the write-up will pair billing data with these usage metrics so the recommendation is grounded in measured demand, not a generic "serverless is cheaper" claim. If the data contradicts the thesis — if traffic turns out dense and steady rather than bursty — the metrics will show that too, and the architecture choice should be revisited on evidence.
 
 ## Alerts and Routing
 

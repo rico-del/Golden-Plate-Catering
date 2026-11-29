@@ -57,7 +57,7 @@ fi
 
 current_before_deploy=$(readlink -f "$current_link")
 previous_target=$current_before_deploy
-previous_version=$(sed -n 's/^APP_VERSION=//p' "$release_env" 2>/dev/null | head -n 1)
+previous_version=$(sed -n 's/^APP_VERSION=//p' "$release_env" 2>/dev/null | head -n 1 || true)
 previous_version=${previous_version:-legacy}
 if [[ "$previous_target" == "$release_dir" && -f "$previous_target_file" && -f "$previous_version_file" ]]; then
   previous_target=$(<"$previous_target_file")

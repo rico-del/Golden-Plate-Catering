@@ -20,6 +20,8 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    outputs:
+      deployment_allowed: ${{ steps.push_guard.outputs.deployment_allowed }}
     steps:
       - name: Validate optional release SHA
         if: inputs.release_sha != ''
@@ -35,6 +37,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Check push ancestry before production deployment
+        id: push_guard
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUSH_BEFORE" =~ ^[a-f0-9]{40,64}$ && "$PUSH_AFTER" =~ ^[a-f0-9]{40,64}$ ]] \
+            && git merge-base --is-ancestor "$PUSH_BEFORE" "$PUSH_AFTER" 2>/dev/null; then
+            echo "deployment_allowed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deployment_allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Production deployment skipped because the push is not a verified fast-forward."
+          fi
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -56,7 +76,9 @@ jobs:
 
   deploy:
     needs: verify
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'push' || needs.verify.outputs.deployment_allowed == 'true')
     runs-on: ubuntu-latest
     environment: production
     outputs:
@@ -323,7 +345,7 @@ jobs:
         continue-on-error: true
         env:
           SLACK_DEPLOYMENT_WEBHOOK_URL: ${{ secrets.SLACK_DEPLOYMENT_WEBHOOK_URL }}
-          DEPLOY_RESULT: ${{ needs.verify.result == 'success' && needs.deploy.result == 'success' && 'success' || 'failure' }}
+          DEPLOY_RESULT: ${{ needs.verify.result == 'success' && needs.deploy.result == 'success' && 'success' || needs.deploy.result == 'skipped' && 'skipped' || 'failure' }}
           RELEASE_ID: ${{ needs.deploy.outputs.release_sha || github.sha }}
           ROLLBACK_RESULT: ${{ needs.deploy.outputs.rollback_result || 'not required or not confirmed' }}
           ROLLBACK_STARTED: ${{ needs.deploy.outputs.rollback_started || 'false' }}

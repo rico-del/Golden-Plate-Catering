@@ -1,76 +1,76 @@
-# Observability Operations
+# Monitoring and observability operations
 
-## Status and Capacity Decision
+This guide describes the monitoring configuration in this directory, its intended coverage, deployment prerequisites, secure access model, and validation steps. It distinguishes configuration in Git from services verified as running.
 
-The production application was inspected through AWS Systems Manager on 2026-10-31. It runs on an Ubuntu 24.04 `t3.micro` with 1 GiB nominal RAM (about 909 MiB visible), 20 GiB root storage, about 519 MiB available RAM and 16% root filesystem use at inspection time. The observed load averages were 0.08, 0.02 and 0.01. `golden-plate.service`, Nginx and the SSM Agent were active; Docker and Docker Compose were not installed. The security group admits public TCP 80/443 only. Public HTTPS and `/api/health` returned 200 with a valid TLS chain.
+## Current status
 
-Prometheus, Grafana, Alertmanager and two exporters should not be colocated on this host. The Compose stack is prepared for a separate, approved monitoring EC2 host. Nothing in this directory has been deployed to AWS, and no alert, scrape, Slack delivery or reboot-persistence test has been claimed as successful.
+| Component / capability | Repository evidence | Deployment or runtime status in this review |
+| --- | --- | --- |
+| Prometheus, Grafana, Alertmanager, Node Exporter, Blackbox Exporter | Defined in `docker-compose.yml` with configuration, rules, and dashboards | Monitoring README reports a prepared stack for a separate approved host; no deployment/runtime proof was available here. |
+| Production application Prometheus scrape | HTTPS `/metrics` scrape with bearer-token file configured | Application endpoint is token-gated in code; token provisioning and successful scrape are unverified. |
+| Production EC2 Node Exporter | File-discovery target file exists but contains an empty list; install script is provided | Not currently configured as a scrape target in tracked target data; service installation/runtime is unverified. |
+| Public HTTP probes | Blackbox targets in Prometheus config | Probes are configured for Version 1 homepage and health endpoint. Successful probe history is unavailable. The Version 2 CloudFront probe is not present in the current `prometheus.yml`. |
+| Serverless CloudWatch alarms/log groups | Declared in `terraform/serverless-stack/main.tf` | Configuration exists; deployed resources, alarm state, and SNS delivery are unverified. |
+| Slack alert and deployment notifications | Alertmanager webhook-file configuration and optional GitHub deployment secret usage | Webhook values, provisioning, and delivery tests are unavailable; delivery is not claimed. |
+| Grafana dashboards | Five JSON dashboard files and file provisioning config | Dashboard definitions exist; Grafana availability and dashboard rendering are unverified. |
 
-## Architecture
+The repository's earlier operational notes say the existing application host is a small Ubuntu EC2 instance and that the monitoring containers should not be colocated with it. Treat the proposed separate monitoring host and its recurring charge as requiring approval; no live host inventory was accessible in this review.
 
-Observability covers **both** Golden Plate stacks: the v1 EC2 site (`goldenplatecatering.duckdns.org`) and the v2 serverless stack (CloudFront + API Gateway + Lambda). The v2 stack's metrics come from the same Prometheus: CloudWatch-oriented signals (Lambda errors, throttles, API 5xx) are exposed through the existing alerting path, and the blackbox exporter probes the CloudFront distribution the same way it probes v1.
+## Monitoring architecture
+
+The configuration is intended to monitor Version 1 (the public EC2-backed site) and selected serverless signals via AWS CloudWatch. Prometheus runs on a separate monitoring host, scraping its own Node Exporter, the authenticated Version 1 application metrics endpoint, and Blackbox probes of the Version 1 public homepage and `/api/health`. A file-discovery target can be populated for a private production Node Exporter after approved host/network configuration.
 
 ```mermaid
 flowchart LR
-  subgraph V1[Stack 1: EC2-backed]
-    Visitor[Public visitor] --> Nginx[Nginx HTTPS]
-    Nginx --> App[Node.js systemd service]
-    App --> Atlas[(MongoDB Atlas)]
-  end
-  subgraph V2[Stack 2: Serverless]
-    V2User[Visitor] --> CF[CloudFront]
-    CF --> S3[Private S3]
-    CF --> APIGW[API Gateway HTTP API]
-    APIGW --> Lambda[Lambda x4]
-    Lambda --> DDB[(DynamoDB)]
-  end
-  subgraph Monitoring[Separate monitoring host]
-    Prom[Prometheus - 14 day retention]
-    Grafana[Grafana - authenticated]
-    Alertmanager[Alertmanager]
-    Node[Node Exporter]
-    Blackbox[Blackbox Exporter]
-    Grafana --> Prom
-    Prom --> Alertmanager
-    Prom --> Node
-    Prom --> Blackbox
-  end
-  Prom -. HTTPS scrape with bearer token .-> App
-  Prom -. private TCP 9100 after approval .-> ProductionNode[Production Node Exporter]
-  Blackbox --> Nginx
-  Blackbox --> CF
-  Alertmanager -. approved incoming webhook .-> OpsSlack[Slack #golden-plate-alerts]
-  Actions[GitHub Actions] -. optional webhook secret .-> DeploySlack[Slack #golden-plate-deployments]
+  Site[Version 1 public site] -->|HTTPS homepage and health| Blackbox[Blackbox Exporter]
+  App[Version 1 /metrics] -->|HTTPS bearer token| Prometheus
+  Host[EC2 Node Exporter - pending target/service verification] --> Prometheus
+  Blackbox --> Prometheus
+  LocalNode[Monitoring host Node Exporter] --> Prometheus
+  Prometheus --> Grafana[Grafana dashboards]
+  Prometheus --> Alertmanager[Alertmanager]
+  Alertmanager -. configured Slack webhook .-> Slack[Operations channel]
+  V2[Version 2 AWS services] --> CW[CloudWatch logs and metrics]
+  CW --> Alarms[Terraform-declared alarms]
+  Alarms --> SNS[Configured SNS topic/subscription]
 ```
 
-Prometheus and exporters have no host-published public ports. Grafana, Prometheus and Alertmanager bind to loopback on the monitoring host and are reached through an SSM port-forwarding session. The production `/metrics` route is protected by a bearer token. Production Node Exporter still requires installation and a security-group rule from the dedicated monitoring security group; the optional Terraform input defaults to `null`. Serverless-side signals (Lambda error/throttle alarms, API 5xx alarm, DynamoDB consumed capacity) are surfaced through the CloudWatch alarms provisioned by `terraform/serverless.tf` and forwarded on the same Alertmanager routing, so one operator view covers both stacks.
+The current Prometheus scrape configuration does **not** include the CloudFront URL or serverless metrics. Serverless monitoring is configured separately through CloudWatch log groups and alarms in Terraform. Do not interpret the aspirational dual-version diagram or README prose as evidence that Version 2 telemetry is currently scraped by Prometheus.
 
-Release-blocking checks are the SSM host deployment result and public HTTPS `/api/health` response/version. Monitoring target availability is advisory until a separate host is configured; its absence is reported as unconfigured, not treated as application success. Once configured, scrape checks should be added to the release workflow only through a private, authenticated management path, never by publishing Prometheus or exporter ports. A scrape outage does not override an application health failure.
+Prometheus, Grafana, and Alertmanager publish ports only on `127.0.0.1` in Compose. The intended remote access path is AWS Systems Manager (SSM) port forwarding; do not expose ports 3000, 9090, 9093, 9100, or 9115 to the public internet.
 
-## Components
+## Component responsibilities and signals
 
-- Prometheus scrapes every 30 seconds, retains 14 days of data, caps its TSDB at 5 GB, persists to a named Docker volume, and evaluates recording and alert rules.
-- Node Exporter collects metrics from the monitoring host. A file-discovery target is reserved for the production EC2 private address after the private rule and host service are approved.
-- Blackbox Exporter checks only the public homepage and `/api/health` over HTTPS. It records HTTP success/status/latency, DNS lookup and certificate expiry.
-- The application exports bounded HTTP metrics, aggregate enquiry/review counts, version and persisted deployment state. Customer names, contact information, IDs and arbitrary paths are not metric labels.
-- Grafana provisions Infrastructure Overview, Application Performance, Availability and Uptime, Deployment and Release Overview, and Business Activity dashboards.
-- Alertmanager sends operational firing and recovery notifications to the approved `#golden-plate-alerts` Slack webhook. GitHub Actions uses a separate secret/webhook for `#golden-plate-deployments`.
+- **Prometheus:** scrapes every 30 seconds; configured for 14-day time retention and a 5 GB storage cap, persistent volume, recording rules, and alert evaluation.
+- **Grafana:** reads the provisioned Prometheus data source and JSON dashboards. Definitions are in `grafana/dashboards/`; they are not proof that a Grafana instance is deployed.
+- **Alertmanager:** groups warning/critical alerts, sends firing and resolved notifications to a configured Slack webhook file, and inhibits related warnings when a critical alert exists. Delivery needs a provisioned webhook and test.
+- **Node Exporter:** Compose config collects monitoring-host metrics. A separate install script and file-discovery slot are provided for production-host metrics; current tracked target list is empty.
+- **Blackbox Exporter:** configured HTTPS GET checks for Version 1 `/` and `/api/health` requiring HTTP 200 and TLS.
+- **Application metrics:** token-protected `GET /metrics` exports normalized HTTP method/route/status counts, failures and duration histograms, aggregate review/enquiry event counts, release/version information, and release outcomes. It intentionally does not use customer names, contacts, IDs, or arbitrary request paths as metric labels.
+- **CloudWatch:** serverless Terraform declares Lambda/API log groups and alarms for function errors/throttles and API 5xx responses, with SNS actions. The configured alarm thresholds are in `terraform/serverless-stack/main.tf`; their current state and notification delivery are unknown.
+- **Slack:** distinct optional integration points exist for Alertmanager operations and GitHub deployment outcomes. A secret reference/configuration is not evidence of successful notification delivery.
 
-## Required Approval and AWS Setup
+Prometheus alert rules include failed public HTTP probes (3 minutes), unavailable application metrics (5 minutes), host exporter availability (5 minutes), high CPU (>85% for 15 minutes), memory (>90% for 10 minutes), root filesystem usage (>85% for 10 minutes), 5xx ratio (>5% for 10 minutes), request p95 latency (>1.5 seconds for 10 minutes), and TLS expiry within 14 days. Some host-dependent alerts cannot provide useful signal until the corresponding exporter target is deployed and reachable.
 
-1. Obtain client approval for a separate monitoring host and its recurring charge. A 4 GiB instance is the recommended starting point for the five containers and OS; the live application host is not suitable.
-2. Create the monitoring host in the existing production VPC with SSM enabled, an instance role for Systems Manager, a dedicated security group, and no public ingress. Permit outbound HTTPS for image pulls/SSM or use approved VPC endpoints.
-3. Install Docker Engine and the Compose plugin on that host. Keep Grafana/Prometheus/Alertmanager ports bound to localhost as configured. Do not add inbound rules for ports 3000, 9090, 9093, 9100 or 9115.
-4. Approve an application metrics bearer token. Store the token as a protected file at `/etc/golden-plate/metrics.env` on the application host with mode `0600` and owner `root`; the release systemd drop-in reads that file. Store the matching token in `monitoring/secrets/app_metrics_token` on the monitoring host with owner `root`, group `65534`, mode `0440` so Prometheus's unprivileged container user can read it. Synchronize it through an approved secret-management process, never a workflow command line or repository file.
-5. Install the Ubuntu `prometheus-node-exporter` package on the production host only after approval by running `sudo bash monitoring/install-production-node-exporter.sh` through an approved SSM session. The script uses IMDSv2 and binds to the host's private IPv4 address. Set Terraform `monitoring_security_group_id` to the monitoring host's dedicated security group, review the plan, and apply only the TCP 9100 source-security-group rule. Add the production host private address to `monitoring/prometheus/targets/production-host.json` as a JSON list, for example `[{"targets":["<private-address>:9100"]}]`.
-6. Request dedicated Slack incoming webhooks for the operational and deployment channels. Put the operational webhook in `monitoring/secrets/slack_alerts_webhook` with owner `root`, group `65534`, mode `0440`; configure GitHub secret `SLACK_DEPLOYMENT_WEBHOOK_URL` for the deployment channel. Never commit either value.
-7. Generate a unique Grafana administrator password and place it in `monitoring/secrets/grafana_admin_password` with owner `root`, group `472`, mode `0440` so Grafana's unprivileged process can read it. These three secret files are ignored by Git.
+## Dashboards
 
-The application metrics route returns 404 unless `METRICS_TOKEN` is configured, so it remains closed by default. The release service reads the optional `/etc/golden-plate/metrics.env`; no production secret has been created or installed by this change.
+The repository provisions five dashboards by file:
 
-## Deploy the Monitoring Host
+| Dashboard | Intended coverage | Readiness caveat |
+| --- | --- | --- |
+| Infrastructure Overview | CPU, memory, filesystem, network and load | Production host panels require its exporter to be installed and target configured. |
+| Application Performance | Request rate, error ratio and latency | Requires successful authenticated application scrapes and sufficient observations. |
+| Availability and Uptime | HTTP probe success, response and TLS/DNS signals | Current targets cover the EC2 site only; not evidence of a live dashboard. |
+| Deployment and Release Overview | Application version and release/rollback metrics | Depends on application metrics scrape and persisted deployment state. |
+| Business Activity | Aggregate enquiry/review submissions | Aggregates are submission events, not visitor, booking, or revenue analytics. |
 
-From the `monitoring` directory, after provisioning the host and creating the secret files:
+Google Analytics and Search Console are not configured here.
+
+## Prerequisites and deployment
+
+Deployment is for an approved, separate monitoring host. The Compose configuration has approximately 1.25 GiB of configured container memory limits (excluding the operating system) and 1.55 CPU shares worth of caps; the existing monitoring notes recommend starting with a 4 GiB host. Validate capacity and cost before provisioning. Prerequisites include Docker Engine and the Compose plugin, SSM-managed host and instance role, VPC connectivity, an appropriately restricted security group, and approval for recurring charges.
+
+From the `monitoring/` directory, after provisioning the host and creating the secret files described below:
 
 ```sh
 docker compose config --quiet
@@ -79,9 +79,9 @@ docker compose up -d
 docker compose ps
 ```
 
-The Compose file pins image versions, sets per-container memory/CPU caps, enables restart-after-reboot behavior, and persists Prometheus, Alertmanager and Grafana data in named volumes. Prometheus retention is limited to 14 days/5 GB. Do not increase retention until disk use has been reviewed.
+Compose declares restart policies and named data volumes; this does not prove reboot recovery has been tested. Run `docker compose config --quiet` before startup to catch missing configuration/secrets. Do not commit the `monitoring/secrets/` files.
 
-Use SSM port forwarding from an authorized workstation to access Grafana at `http://127.0.0.1:3000`:
+The following SSM forwarding example opens Grafana locally. Keep the session open while accessing `http://127.0.0.1:3000`:
 
 ```sh
 aws ssm start-session \
@@ -91,85 +91,79 @@ aws ssm start-session \
   --region "$AWS_REGION"
 ```
 
-Prometheus and Alertmanager can be accessed with equivalent sessions using remote ports 9090 and 9093. Do not create public ingress to make dashboards convenient.
+Use equivalent sessions with remote/local port `9090` for Prometheus or `9093` for Alertmanager. Ensure the caller is authorized for SSM and the instance is managed by Systems Manager. The application metrics endpoint remains closed unless `METRICS_TOKEN` is configured.
 
-## Secrets and Environment
+### Secret handling
 
-| Location | Value | Purpose |
+| Secret location | Purpose | Documented controls |
 | --- | --- | --- |
-| Application host `/etc/golden-plate/metrics.env` | `METRICS_TOKEN=<approved random token>` | Bearer authentication for `GET /metrics`; root-owned, mode 0600 |
-| `monitoring/secrets/app_metrics_token` | Same token | Prometheus authenticated scrape; mode 0600 |
-| `monitoring/secrets/slack_alerts_webhook` | Operational Slack webhook URL | Alertmanager operational notifications |
-| `monitoring/secrets/grafana_admin_password` | Unique administrator password | Grafana bootstrap credential |
-| GitHub repository secret `SLACK_DEPLOYMENT_WEBHOOK_URL` | Deployment Slack webhook URL | Workflow started/completed outcome notices |
+| Application host `/etc/golden-plate/metrics.env` | `METRICS_TOKEN` for the application endpoint | Root-owned, mode `0600`; provision through approved access. |
+| `monitoring/secrets/app_metrics_token` | Prometheus bearer token (must match application value) | Mode `0600`; never commit or print it. |
+| `monitoring/secrets/slack_alerts_webhook` | Alertmanager operational notifications | Restrict file access to the container/process as configured; webhook is sensitive. |
+| `monitoring/secrets/grafana_admin_password` | Grafana bootstrap credential | The existing setup notes specify owner `root`, group `472`, mode `0440`. |
+| GitHub Environment/repository secret `SLACK_DEPLOYMENT_WEBHOOK_URL` | Optional deployment notifications | Store in GitHub secret settings, never workflow logs or repository variables. |
 
-Do not pass token or webhook values as CLI arguments, Terraform outputs, workflow logs, metric labels, or dashboard variables. Rotate each secret using the same approved process at both endpoints.
+Never place secret values in command-line arguments, Terraform outputs, Git, metric labels, dashboard variables, or logs. Rotate the application token at both endpoints as one controlled change, then confirm Prometheus can scrape. Rotate webhook/password secrets through authorized secret stores and verify only with an approved test, not by displaying their values. No rotation or delivery test was performed during this review.
 
-## Dashboards and Metric Coverage
+## Validation and troubleshooting
 
-- **Infrastructure Overview:** CPU, available memory, filesystem use/free space, network receive/transmit and system load. Production host panels remain empty until its private exporter target is enabled.
-- **Application Performance:** request rate, bounded status distribution, 5xx ratio, p50/p95/p99 latency, and aggregate persisted submissions.
-- **Availability and Uptime:** blackbox success, response duration/status, DNS resolution duration and TLS days remaining — now probing both the EC2 site and the CloudFront distribution.
-- **Deployment and Release Overview:** current application SHA, successful/failed deployment totals, rollback total, last attempt duration and last success timestamp.
-- **Business Activity:** persisted enquiries, failed enquiry attempts and persisted reviews. These are aggregate submission events, not visitors, customers or bookings.
-- **Serverless Signals (v2):** Lambda error/throttle alarm state, API Gateway 5xx ratio, DynamoDB consumed capacity and CloudFront cache hit ratio, so v2 can be evaluated against v1 under the same window.
+Run commands from the `monitoring/` directory unless indicated. These are diagnostic steps; they do not prove the remote stack is present.
 
-Prometheus is operational telemetry, not search analytics. Google Analytics 4 and Google Search Console are not configured. Add them only after the client approves the property IDs, privacy notice and consent requirements; never send enquiry PII to those tools.
+### Containers do not start or keep restarting
 
-## Why these metrics matter for the architecture decision
+```sh
+docker compose config --quiet
+docker compose ps
+docker compose logs --since=30m prometheus alertmanager grafana node-exporter blackbox-exporter
+```
 
-The metrics exist for more than alerting. They are the evidence base for a thesis: **Golden Plate's traffic pattern makes serverless the better long-term fit.** The reasoning is testable, not rhetorical:
+Check for missing secret files, invalid YAML, host resource pressure, volume permissions, and container exit status. Do not paste secret-bearing output into tickets or public logs. Restart only the affected service after diagnosing its cause; avoid deleting named volumes as a first response.
 
-- A catering site gets sporadic, low, bursty traffic — a handful of enquiries and review reads per day, with occasional spikes around marketing pushes or seasonal peaks. If the metrics confirm sustained near-zero request rate between bursts, the always-on EC2 bill is paying for idle capacity almost all of the time, while Lambda+DynamoDB costs scale to essentially zero during the same periods.
-- p95 latency and 5xx ratio from both stacks, measured over the same window, verify that moving to serverless does not degrade the user experience in exchange for the cost benefit.
-- DynamoDB consumed-capacity and Lambda concurrency data, against v1's flat t3.micro utilization, quantify the difference in scaling behaviour: v1 is one fixed box regardless of demand, v2 is pay-per-request.
+### Prometheus targets are down or application metrics are missing
 
-When the cost-comparison window closes, the write-up will pair billing data with these usage metrics so the recommendation is grounded in measured demand, not a generic "serverless is cheaper" claim. If the data contradicts the thesis — if traffic turns out dense and steady rather than bursty — the metrics will show that too, and the architecture choice should be revisited on evidence.
+Through an authorized SSM port-forward session to port 9090, inspect Prometheus `Status > Targets` or query its targets endpoint:
 
-## Alerts and Routing
+```sh
+curl -fsS http://127.0.0.1:9090/-/healthy
+curl -fsS http://127.0.0.1:9090/api/v1/targets
+```
 
-Operational alerts use Alertmanager grouping (`alertname`, `instance`, `severity`), a 30-second group wait, 5-minute group interval, 4-hour repeat interval and recovery notifications. Implemented rules cover public probe failure, app metrics scrape failure, production/monitoring Node Exporter availability, Prometheus self-scrape, sustained CPU >85% for 15 minutes, memory >90% for 10 minutes, root disk >85% for 10 minutes, HTTP 5xx ratio >5% for 10 minutes, p95 latency >1.5 seconds for 10 minutes, and TLS expiry within 14 days.
+For the application target, check the `production-app` target error, HTTPS reachability, and that the root-protected application token matches `monitoring/secrets/app_metrics_token`. Confirm `METRICS_TOKEN` is configured on the application and that the scrape target is the intended public host. Do not expose the metrics endpoint publicly just to test it. If target is absent, review `prometheus/prometheus.yml`; configuration in Git alone does not install a target or start Prometheus.
 
-Alerts depending on production host metrics cannot evaluate until Node Exporter is installed and the private target is configured. Slack routes cannot deliver until the client-approved webhook is supplied. Deployment notifications use GitHub Actions and report the release SHA, environment, run link and rollback outcome; notifications do not claim success unless the workflow succeeds.
+### Blackbox probe fails
 
-## Validation
+Inspect the `production-http` targets and probe result (`probe_success`, `probe_http_status_code`, `probe_duration_seconds`, and TLS expiry metrics). Check DNS, TLS validity, HTTPS reachability, and whether the endpoint returns the configured expected HTTP 200. Probe failure means the probe failed from the monitoring host's network path; confirm the public endpoint independently before diagnosing application downtime.
 
-After the separate host and secrets are configured, validate in this order:
+### CloudWatch alarm or email issue
 
-1. `docker compose config --quiet` and `docker compose ps`.
-2. `curl http://127.0.0.1:9090/-/healthy` and `curl http://127.0.0.1:9090/api/v1/targets`; confirm Prometheus, exporters and production HTTP probes are `up`.
-3. Query `probe_success`, `probe_http_status_code`, `probe_dns_lookup_time_seconds`, and `probe_ssl_earliest_cert_expiry` in Prometheus.
-4. Confirm the authenticated `production-app` target is up and query `application_info`, `http_requests_total`, `enquiries_submitted_total` and `deployment_successes_total`.
-5. Confirm Grafana provisions all five dashboards and its Prometheus data source is healthy.
-6. Run `promtool check config` and `promtool check rules` using the pinned Prometheus image; run `amtool check-config` using the pinned Alertmanager image.
-7. Send an approved synthetic test alert to a non-customer test route or approved Slack channel and verify both firing and resolved notifications. Do not trigger resource or availability alerts by disrupting production.
-8. Restart containers and verify volume-backed history persists. Schedule a controlled monitoring-host reboot and verify restart policies. Do not reboot the production application host as an alert test.
+In the relevant AWS account/region, inspect the alarm state and metric dimensions for Lambda `Errors`/`Throttles` and API Gateway `5xx`, then inspect the associated SNS topic and subscription confirmation. Terraform declares alarms, but missing data, unconfirmed subscriptions, or absent resources can prevent notifications. Do not claim successful delivery without a controlled test.
 
-None of these remote integration tests have been run because the monitoring host, token and Slack destinations have not been provisioned.
+### Grafana is inaccessible
 
-## Maintenance, Backup and Troubleshooting
+Confirm the SSM session is active, local port 3000 is not already occupied, and `docker compose ps grafana` reports the service running. Check logs and secret-file ownership/permissions. Access the local forwarded address only; do not open public security-group ingress.
 
-- Back up `monitoring/` configuration in Git and back up the `prometheus-data`, `grafana-data` and `alertmanager-data` volumes before host replacement or maintenance. Keep backups encrypted and access-controlled; metrics can reveal operational and business activity.
-- For a consistent manual volume backup, stop stateful services, archive each named volume to an encrypted backup directory, then restart services:
+### Alertmanager does not notify
 
-  ```sh
-  backup_dir=/path/to/encrypted-backups
-  docker compose stop prometheus alertmanager grafana
-  for volume in prometheus-data alertmanager-data grafana-data; do
-    docker run --rm \
-      --mount "type=volume,source=golden-plate-monitoring_${volume},target=/source,readonly" \
-      --mount "type=bind,source=$backup_dir,target=/backup" \
-      alpine:3.22 tar -czf "/backup/${volume}-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C /source .
-  done
-  docker compose start prometheus alertmanager grafana
-  ```
-- Inspect `docker compose logs --since=30m prometheus alertmanager grafana node-exporter blackbox-exporter` for component failures. Do not paste secret files or webhook-bearing configuration into tickets.
-- If a target is down, verify the host service, private route/security-group source, target address and Prometheus target status. For app metrics, check file permissions and that the token matches without printing it.
-- If notifications stop, verify Alertmanager's active alerts, webhook rotation and approved channel. Test with a synthetic alert; do not lower real alert thresholds just to generate a message.
-- For disk pressure, inspect Prometheus volume size and retention before deleting data. Prometheus history is disposable only if stakeholders accept losing it; dashboards and configuration remain in Git.
-- For application rollback, use the authorized GitHub manual deployment with a known existing 40-character release SHA. The host retains prior releases under `/opt/golden-plate/releases`; MongoDB and `/var/lib/golden-plate/data` are outside the release directories.
-- On a failed deployment, inspect the SSM command invocation and systemd journal. The workflow fails when host or public health/version verification fails; public verification failure triggers an independent SSM rollback request.
+Inspect Alertmanager logs and active alerts through the authorized 9093 port-forward. Verify the webhook file exists and its configured value is valid without printing it. Confirm route labels match the configured warning/critical routes, and use an approved synthetic alert/channel to test firing and recovery. No delivery test is established by the repository configuration alone.
 
-## Resource and Cost Estimate
+### SSM connection failure
 
-The existing application EC2 remains unchanged and receives no monitoring containers. The Compose caps total roughly 1.3 GiB of container memory before the host OS, so a separate 4 GiB instance is the recommended starting point; provision a 30 GiB gp3 volume and monitor actual usage. A planning-only estimate for one continuously running `t3.medium`, 30 GiB gp3 and one public IPv4 address in the Ireland region is approximately **US$35–45 per month**, before data transfer, taxes, support or price changes. This is not a live AWS quote; use the AWS Pricing Calculator and client approval before creating resources. No monitoring infrastructure cost was created by this change.
+Verify the instance ID and region, caller SSM permissions, instance SSM agent/managed status, instance role, and outbound connectivity to Systems Manager endpoints. Check that the selected port-forwarding document is available for the account/region. Do not substitute public ingress as a workaround.
+
+## Retention, backups, resources, and costs
+
+Prometheus is configured for at most 14 days or 5 GB of TSDB data; Alertmanager local data retention is set to 120 hours. Grafana, Prometheus, and Alertmanager use named volumes. These are local persistence settings, not a backup or disaster-recovery guarantee. Plan encrypted, access-controlled backups before host replacement, and confirm restoration procedures. The current repository does not establish that backups or reboot recovery have been tested.
+
+The existing Compose caps total about 1.25 GiB RAM and 1.55 CPU across five containers before host OS overhead. A separate host avoids adding this load to the small application instance. AWS costs may include EC2, EBS, data transfer, logs, and any paid services; no verified monitoring-host bill or live host size is available, so no cost amount is stated. Confirm budget and approval before provisioning.
+
+## Limitations and next steps
+
+1. Confirm with authorized AWS read-only inventory whether the monitoring host and serverless resources exist and record deployment/runtime evidence.
+2. If approved, provision and validate the separate monitoring host, secret files, SSM-only access, container health, and reboot persistence.
+3. Decide whether production EC2 Node Exporter is needed; approve its private network rule and host service before populating the empty discovery target.
+4. Provision and test the application metrics token; verify safe metric labels and target health.
+5. Test operational Slack and GitHub deployment notifications through approved test channels.
+6. Decide explicitly whether Version 2 needs CloudWatch dashboards/alarms only or should also receive an external blackbox probe; current Prometheus config does not probe it.
+7. Collect comparable cost and service observations before making an architecture recommendation.
+
+Until these checks are completed, monitoring components and integrations should be described as configured or prepared—not operationally verified.

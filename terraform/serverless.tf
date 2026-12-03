@@ -6,42 +6,42 @@ locals {
     admin          = "golden-plate-admin"
   }
   cognito_domain             = "${var.cognito_domain_prefix}.auth.${var.aws_region}.amazoncognito.com"
-  cognito_issuer             = "https://cognito-idp.${var.aws_region}.amazonaws.com/${aws_cognito_user_pool.serverless[0].id}"
+  cognito_issuer             = var.enable_serverless ? "https://cognito-idp.${var.aws_region}.amazonaws.com/${aws_cognito_user_pool.serverless[0].id}" : ""
   serverless_lambda_artifact = abspath(var.serverless_lambda_package_path)
   serverless_csp             = "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; media-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://${local.cognito_domain}; object-src 'none';"
   lambda_function_iam_statements = {
     reviews_read = [{
       Effect   = "Allow"
       Action   = ["dynamodb:Query"]
-      Resource = ["${aws_dynamodb_table.serverless[0].arn}/index/GSI1"]
+      Resource = [var.enable_serverless ? "${aws_dynamodb_table.serverless[0].arn}/index/GSI1" : ""]
     }]
     review_submit = [{
       Effect   = "Allow"
       Action   = ["dynamodb:PutItem"]
-      Resource = [aws_dynamodb_table.serverless[0].arn]
+      Resource = [var.enable_serverless ? aws_dynamodb_table.serverless[0].arn : ""]
     }]
     enquiry_submit = [
       {
         Effect   = "Allow"
         Action   = ["dynamodb:PutItem"]
-        Resource = [aws_dynamodb_table.serverless[0].arn]
+        Resource = [var.enable_serverless ? aws_dynamodb_table.serverless[0].arn : ""]
       },
       {
         Effect   = "Allow"
         Action   = ["sns:Publish"]
-        Resource = [aws_sns_topic.enquiries[0].arn]
+        Resource = [var.enable_serverless ? aws_sns_topic.enquiries[0].arn : ""]
       }
     ]
     admin = [
       {
         Effect   = "Allow"
         Action   = ["dynamodb:Query"]
-        Resource = ["${aws_dynamodb_table.serverless[0].arn}/index/GSI2"]
+        Resource = [var.enable_serverless ? "${aws_dynamodb_table.serverless[0].arn}/index/GSI2" : ""]
       },
       {
         Effect   = "Allow"
         Action   = ["dynamodb:UpdateItem", "dynamodb:DeleteItem"]
-        Resource = [aws_dynamodb_table.serverless[0].arn]
+        Resource = [var.enable_serverless ? aws_dynamodb_table.serverless[0].arn : ""]
       }
     ]
   }

@@ -46,18 +46,10 @@ resource "aws_eip" "site" {
   }
 }
 
-data "aws_ami" "ubuntu" {
-  most_recent = true
-  owners      = ["099720109477"]
-
-  filter {
-    name   = "name"
-    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"]
-  }
-  filter {
-    name   = "virtualization-type"
-    values = ["hvm"]
-  }
+locals {
+  # Pinned to the AMI the live instance runs, so plans do not propose a
+  # replacement every time Canonical publishes a new daily build.
+  ubuntu_ami_id = "ami-0445442ed20a2c6f8"
 }
 
 resource "aws_vpc" "site" {
@@ -260,7 +252,7 @@ resource "aws_ssm_parameter" "admin_password" {
 }
 
 resource "aws_instance" "site" {
-  ami                         = data.aws_ami.ubuntu.id
+  ami                         = local.ubuntu_ami_id
   instance_type               = var.instance_type
   subnet_id                   = aws_subnet.public.id
   vpc_security_group_ids      = [aws_security_group.site.id]
